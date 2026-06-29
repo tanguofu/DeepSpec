@@ -3,6 +3,7 @@ import math
 import os
 
 import torch
+from torch import nn
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
@@ -258,20 +259,49 @@ class BaseTrainer:
         draft_model = draft_model.to(device=self.device, dtype=self.precision_dtype)
 
         # Training only uses the target checkpoint to initialize frozen draft
-        # embeddings and lm_head weights.
-        target_model = AutoModelForCausalLM.from_pretrained(
-            model_args.target_model_name_or_path,
-            dtype=self.precision_dtype,
-        ).to(device="cpu").eval()
-        target_embed_tokens = target_model.get_input_embeddings()
-        target_lm_head = target_model.get_output_embeddings()
-        assert (target_lm_head is not None) and (target_embed_tokens is not None)
+        # embeddings and lm_head weights. Load only these two weights from the
+        # safetensors index to avoid loading the full 704GB model into CPU RAM.
+        import json as _json
+        from safetensors import safe_open
+
+        _index_path = os.path.join(model_args.target_model_name_or_path, "model.safetensors.index.json")
+        with open(_index_path) as _f:
+            _index = _json.load(_f)
+        _weight_map = _index["weight_map"]
+        _embed_file = _weight_map.get("model.embed_tokens.weight")
+        _lm_head_file = _weight_map.get("lm_head.weight")
+        _target_keys = ["model.embed_tokens.weight", "lm_head.weight"]
+        _files_needed = set()
+        for _k in _target_keys:
+            _f = _weight_map.get(_k)
+            if _f:
+                _files_needed.add(_f)
+        _weights = {}
+        for _fname in _files_needed:
+            _path = os.path.join(model_args.target_model_name_or_path, _fname)
+            with safe_open(_path, framework="pt", device="cpu") as _sf:
+                for _k in _sf.keys():
+                    if _k in _target_keys:
+                        _weights[_k] = _sf.get_tensor(_k)
+
+        class _FakeEmbed(nn.Module):
+            def __init__(self, weight):
+                super().__init__()
+                self.weight = nn.Parameter(weight)
+        class _FakeLMHead(nn.Module):
+            def __init__(self, weight):
+                super().__init__()
+                self.weight = nn.Parameter(weight)
+
+        _embed_w = _weights["model.embed_tokens.weight"].to(self.precision_dtype)
+        _lm_head_w = _weights["lm_head.weight"].to(self.precision_dtype)
+        target_embed_tokens = _FakeEmbed(_embed_w)
+        target_lm_head = _FakeLMHead(_lm_head_w)
         draft_model.initialize_embeddings_and_head(
             embed_tokens=target_embed_tokens,
             lm_head=target_lm_head,
             freeze=True,
         )
-        del target_model
         return draft_model, tokenizer
 
     def _build_draft_model(self, *, target_config, model_args):

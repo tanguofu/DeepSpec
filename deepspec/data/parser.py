@@ -51,6 +51,17 @@ TEMPLATE_REGISTRY.register(
 )
 
 
+
+TEMPLATE_REGISTRY.register(
+    "glm5",
+    ChatTemplate(
+        assistant_header="</s>\n",
+        user_header="</s>\n",
+        system_prompt=None,
+        end_of_turn_token=None,
+    ),
+)
+
 class GeneralParser:
     def __init__(self, tokenizer, chat_template):
         self.tokenizer = tokenizer
